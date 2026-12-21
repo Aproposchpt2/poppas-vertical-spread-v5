@@ -119,7 +119,7 @@
               <label class="field">
                 <span>Strategy</span>
                 <select id="strategy">
-                  <option value="auto">Auto by directional bias</option>
+                  <option value="auto">Both spread directions</option>
                   <option value="bull_put">Bull Put Credit Spread</option>
                   <option value="bear_call">Bear Call Credit Spread</option>
                 </select>
@@ -136,7 +136,7 @@
               </label>
 
               <label class="field">
-                <span>Minimum IV rank</span>
+                <span>Minimum IV</span>
                 <output id="ivRankOutput" for="ivRank">20%</output>
                 <input id="ivRank" type="range" min="0" max="100" value="20" step="5" />
               </label>
@@ -159,7 +159,7 @@
               </label>
 
               <label class="field">
-                <span>Maximum bid/ask spread (%)</span>
+                <span>Maximum leg bid/ask spread ($)</span>
                 <input id="maxBidAsk" type="number" min="0.01" max="1.00" step="0.01" value="1.00" />
               </label>
             </div>
@@ -171,13 +171,13 @@
                 <i aria-hidden="true"></i>
               </label>
               <label class="toggle-row">
-                <span><strong>Avoid near-term earnings</strong><small>Exclude symbols with earnings inside 7 days.</small></span>
+                <span><strong>Avoid near-term earnings</strong><small>Exclude flagged earnings through expiration.</small></span>
                 <input id="avoidEarnings" type="checkbox" checked />
                 <i aria-hidden="true"></i>
               </label>
               <label class="toggle-row">
-                <span><strong>Require directional confirmation</strong><small>Match spread direction to the bias engine.</small></span>
-                <input id="directionalConfirmation" type="checkbox" checked />
+                <span><strong>Directional confirmation unavailable</strong><small>Direction reflects the selected strategy only.</small></span>
+                <input id="directionalConfirmation" type="checkbox" disabled />
                 <i aria-hidden="true"></i>
               </label>
             </div>
@@ -202,7 +202,7 @@
               <span>Average ROR</span><strong id="metricRor">—</strong><small>return on defined risk</small>
             </article>
             <article class="metric-card card">
-              <span>Average score</span><strong id="metricScore">—</strong><small>weighted quality score</small>
+              <span>Average score</span><strong id="metricScore">—</strong><small>parent condor criteria met (%)</small>
             </article>
           </div>
 
@@ -240,7 +240,7 @@
                   <tr>
                     <th data-sort="rank">Rank</th>
                     <th data-sort="ticker">Symbol</th>
-                    <th data-sort="bias">Bias</th>
+                    <th data-sort="bias">Direction</th>
                     <th data-sort="strategy">Strategy</th>
                     <th data-sort="dte">Expiration</th>
                     <th data-sort="ned" title="Earnings within this trade's DTE window? Yes = Nasdaq-confirmed date. Yes* = estimated (~91-day projection from last known report, no confirmed date yet) — verify before trading.">NED</th>
@@ -249,8 +249,8 @@
                     <th data-sort="maxrisk">Max risk</th>
                     <th data-sort="ror">ROR</th>
                     <th data-sort="pop">Prob OTM</th>
-                    <th data-sort="ivrank">IV rank</th>
-                    <th data-sort="score">Score</th>
+                    <th data-sort="ivrank">IV</th>
+                    <th data-sort="score">Parent score</th>
                     <th></th>
                   </tr>
                 </thead>
@@ -262,13 +262,13 @@
           <section class="insight-grid" id="chartsPanel">
             <article class="card chart-card">
               <div class="card-heading compact">
-                <div><p class="section-kicker">BIAS ENGINE</p><h3>Directional scores</h3></div>
+                <div><p class="section-kicker">STRATEGY</p><h3>Spread direction (+1 bull, −1 bear)</h3></div>
               </div>
               <div id="biasChart" class="bar-chart chart-placeholder"><span>Awaiting scan</span></div>
             </article>
             <article class="card chart-card">
               <div class="card-heading compact">
-                <div><p class="section-kicker">RANKING ENGINE</p><h3>Candidate scores</h3></div>
+                <div><p class="section-kicker">RANKING ENGINE</p><h3>Parent condor scores</h3></div>
               </div>
               <div id="scoreChart" class="bar-chart chart-placeholder"><span>Awaiting scan</span></div>
             </article>
