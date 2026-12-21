@@ -311,15 +311,25 @@ function summarize(scannedCount) {
   const avgScore = rows.length ? rows.reduce((sum, row) => sum + Number(row.score), 0) / rows.length : 0;
   const avgPop = rows.length ? rows.reduce((sum, row) => sum + Number(row.probability_estimate || 0), 0) / rows.length : 0;
   const higherChanceCount = rows.filter(row => Number(row.probability_estimate || 0) >= .70).length;
-  els.metricScanned.textContent = scannedCount;
+  const pricedSymbols = new Set(state.results.map(row=>row.ticker)).size;
+  const qualifiedSymbols = new Set(rows.map(row=>row.ticker)).size;
+  els.metricScanned.textContent = pricedSymbols;
   els.metricQualified.textContent = rows.length;
-  els.qualifiedCount.textContent = rows.length;
+  els.qualifiedCount.textContent = qualifiedSymbols;
   els.metricRor.textContent = rows.length ? formatPercent(avgRor, 2) : "—";
   els.metricScore.textContent = rows.length ? Math.round(avgScore * 100) : "—";
   els.topScore.textContent = rows.length ? Math.round(Math.max(...rows.map(r=>r.score)) * 100) : "—";
   els.resultsSummary.textContent = rows.length
     ? `${rows.length} candidate${rows.length === 1 ? "" : "s"} passed filters · Avg short OTM ${formatPercent(avgPop)} · ${higherChanceCount} with short OTM ≥ 70%.`
     : "No spreads passed the current filters.";
+  els.resultsSummary.textContent = `${scannedCount} requested · ${pricedSymbols} symbols priced · ${qualifiedSymbols} unique symbols passed · ` + els.resultsSummary.textContent;
+  if (state.missingQuotes) {
+    els.resultsSummary.textContent = (!pricedSymbols ? "Pricing unavailable. " : els.resultsSummary.textContent+" ") + state.missingQuotes+" source rows missing leg quotes.";
+    if (!pricedSymbols) {
+      els.metricScanned.textContent=els.metricQualified.textContent=els.qualifiedCount.textContent="—";
+      els.scannerStatus.textContent="Quotes unavailable";
+    }
+  }
   els.emptyState.querySelector("h3").textContent = !state.results.length && state.missingQuotes ? "Individual option quotes unavailable" : "No qualifying verticals";
   els.emptyState.querySelector("p").textContent = state.missingQuotes ? state.missingQuotes+" source rows lack individual quotes. A fresh scan with leg prices is required." : "Check filters and quote availability.";
   els.emptyState.classList.toggle("hidden", rows.length > 0);
@@ -527,6 +537,9 @@ function openDetail(index) {
       ${detailStat("Strategy", row.spread_type)}
       ${detailStat("Expiration", `${row.expiration} · ${row.dte} DTE`)}
       ${detailStat("Short / long strikes", `${formatStrike(row.short_strike)} / ${formatStrike(row.long_strike)}`)}
+      ${detailStat("Short bid / long ask", "$"+formatStrike(row.short_bid)+" / $"+formatStrike(row.long_ask))}
+      ${detailStat("Short quote", formatPacific(row.short_quote_time))}
+      ${detailStat("Long quote", formatPacific(row.long_quote_time))}
       ${detailStat("Net credit", formatMoney(row.credit))}
       ${detailStat("Maximum risk", formatMoney(row.max_risk))}
       ${detailStat("Return on risk", formatPercent(row.return_on_risk, 2))}
@@ -605,7 +618,7 @@ function openJournal() {
 
 function exportCsv() {
   if (!state.filteredResults.length) return;
-  const headers = ["ticker","bias_label","spread_type","expiration","dte","short_strike","long_strike","short_bid","long_ask","credit","max_profit","max_risk","breakeven","return_on_risk","probability_estimate","implied_volatility","open_interest","score"];
+  const headers = ["ticker","bias_label","spread_type","expiration","dte","short_strike","long_strike","short_bid","long_ask","short_quote_time","long_quote_time","credit","max_profit","max_risk","breakeven","return_on_risk","probability_estimate","implied_volatility","open_interest","score"];
   const rows = state.filteredResults.map(row => headers.map(key => JSON.stringify(row[key] ?? "")).join(","));
   const blob = new Blob([[headers.join(","), ...rows].join("\n")], { type: "text/csv;charset=utf-8" });
   const url = URL.createObjectURL(blob);
