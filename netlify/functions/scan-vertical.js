@@ -43,7 +43,7 @@ async function sbGet(path) {
 // hasn't produced a usable run yet, so it's obvious when to check the
 // pipeline instead of silently serving partial data from an unfinished scan.
 async function latestRun() {
-  const rows = await sbGet('scan_runs?select=id,started_at,completed_at,status,strategy&status=eq.completed&order=completed_at.desc&limit=1');
+  const rows = await sbGet('scan_runs?select=id,started_at,completed_at,status,strategy&status=eq.completed&strategy=eq.SP500_Tight_Condor_Scan_v3_SchwabLive&order=completed_at.desc&limit=1');
   return Array.isArray(rows) && rows[0] ? rows[0] : null;
 }
 
@@ -53,6 +53,33 @@ async function latestRun() {
 
 // Only use the two same-snapshot quotes for this vertical. Legacy rows
 // contain option symbols but no prices, so cannot be priced safely.
+async function pages(params) {
+  const rows=[];
+  for (let offset=0; ;offset+=500) {
+    const batch=await sbGet(params+'&limit=500&offset='+offset);
+    if (!Array.isArray(batch)) throw new Error('Invalid page');
+    rows.push(...batch);
+    if (batch.length<500) return rows;
+  }
+}
+
+function attachLegs(rows,legs,runId) {
+  const key=(sym,expiry,type,strike,code)=>JSON.stringify([sym,expiry,type,+strike,code]);
+  const index=new Map();
+  for (const l of legs) if(l.scan_run_id===runId && l.occ_symbol)
+    index.set(key(l.symbol,l.expiry,l.option_type,l.strike,l.occ_symbol),l);
+  for(const r of rows){
+    r.quotes={};
+    for(const side of ['put','call']){
+      const find=pos=>index.get(key(r.symbol,r.expiry,side==='put'?'P':'C',
+        r[pos+'_'+side],r.source_payload?.['option_'+side+'_'+pos]));
+      const short=find('short'),long=find('long');
+      if(short && long) r.quotes[side]={short_bid:short.bid,short_ask:short.ask,
+        long_bid:long.bid,long_ask:long.ask,iv:short.iv,delta:short.delta,
+        short_time:short.quote_time,long_time:long.quote_time};
+    }
+  }
+}
 function cents(v) {
   if (!['number','string'].includes(typeof v) || !/^\d+(\.\d+)?$/.test(String(v))) return null;
   const n = Number(v)*100;
@@ -60,7 +87,7 @@ function cents(v) {
 }
 function vertical(r,side) {
   const put = side === 'put';
-  const q = r.source_payload?.vertical_quotes?.[side];
+  const q = r.quotes?.[side];
   if (!q || !r.symbol || !r.expiry) return null;
   const short = cents(r['short_'+side]), long = cents(r['long_'+side]);
   if (!short || !long) return null;
@@ -69,7 +96,7 @@ function vertical(r,side) {
   if ([sb,sa,lb,la].includes(null) || sa<sb || la<lb || la===0) return null;
   const credit = sb-la, risk = width-credit;
   if (credit<=0 || risk<=0) return null;
-  const prob = r[side+'_prob_otm'];
+  const prob = q.delta==null ? null : 1-Math.abs(Number(q.delta));
   const spread = Math.max(sa-sb,la-lb)/100;
   return {
     ticker:r.symbol, price:Number(r.spot), bias_label:put?'Bullish':'Bearish',
@@ -78,7 +105,8 @@ function vertical(r,side) {
     width:width/100, short_bid:sb/100, long_ask:la/100,
     credit, max_profit:credit, max_risk:risk, return_on_risk:credit/risk,
     breakeven:(short+(put?-credit:credit))/100,
-    implied_volatility:r.iv==null?null:Number(r.iv)/100,
+    short_quote_time:q.short_time??null, long_quote_time:q.long_time??null,
+    implied_volatility:q.iv==null?null:Number(q.iv)/100,
     open_interest:Number(r['short_'+side+'_oi']??0), bid_ask_dollars:spread,
     earnings_days:r.earnings?0:999, earnings_date:r.earnings_date||'—',
     earnings:!!r.earnings, earnings_estimated:!!r.earnings_estimated,
@@ -109,7 +137,7 @@ exports.handler = async (event) => {
   // Get latest scan run
   let run;
   try { run = await latestRun(); }
-  catch (e) { return j({ error: 'Could not fetch scan run: ' + e.message }, 502); }
+  catch (e) { return j({ error: 'Could not fetch scan run' }, 502); }
 
   if (!run) return j({ error: 'No scan data available yet. The Schwab scan may still be running.' }, 503);
 
@@ -117,8 +145,7 @@ exports.handler = async (event) => {
   let params = [
     'select=*',
     `scan_run_id=eq.${encodeURIComponent(run.id)}`,
-    'order=score.desc,roc.desc',
-    'limit=500',
+    'order=score.desc,roc.desc,id.asc',
   ];
 
   // Filter to requested tickers if provided
@@ -128,9 +155,17 @@ exports.handler = async (event) => {
 
   let rows;
   try {
-    rows = await sbGet(`scan_candidates?${params.join('&')}`);
+    rows = await pages('scan_candidates?'+params.join('&'));
+    const symbols=[...new Set(rows.map(r=>encodeURIComponent(r.symbol)))];
+    const legs=[];
+    for(let i=0;i<symbols.length;i+=75){
+      const filter='&symbol=in.('+symbols.slice(i,i+75).join(',')+')';
+      legs.push(...await pages('scan_option_chain?select=scan_run_id,symbol,expiry,option_type,strike,occ_symbol,bid,ask,iv,delta,quote_time&scan_run_id=eq.'+
+        encodeURIComponent(run.id)+filter+'&order=id.asc'));
+    }
+    attachLegs(rows,legs,run.id);
   } catch (e) {
-    return j({ error: 'Could not fetch candidates: ' + e.message }, 502);
+    return j({ error: 'Could not fetch candidates or leg prices' }, 502);
   }
 
   if (!Array.isArray(rows)) return j({ error: 'Unexpected response from Supabase' }, 502);
@@ -172,7 +207,7 @@ exports.handler = async (event) => {
     },
     results: candidates,
     meta: {
-      rows_without_quotes: rows.filter(r=>!r.source_payload?.vertical_quotes).length,
+      rows_without_quotes: rows.filter(r=>(strategy!=='bear_call'&&!r.quotes.put)||(strategy!=='bull_put'&&!r.quotes.call)).length,
       condors_in_run:   rows.length,
       spreads_returned: candidates.length,
     }
