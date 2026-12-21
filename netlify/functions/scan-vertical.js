@@ -43,7 +43,7 @@ async function sbGet(path) {
 // hasn't produced a usable run yet, so it's obvious when to check the
 // pipeline instead of silently serving partial data from an unfinished scan.
 async function latestRun() {
-  const rows = await sbGet('scan_runs?select=id,started_at,completed_at,status,strategy&status=eq.completed&order=completed_at.desc&limit=1');
+  const rows = await sbGet('scan_runs?select=id,started_at,completed_at,status,strategy&status=eq.completed&strategy=eq.SP500_Tight_Condor_Scan_v3_SchwabLive&order=completed_at.desc&limit=1');
   return Array.isArray(rows) && rows[0] ? rows[0] : null;
 }
 
@@ -51,99 +51,72 @@ async function latestRun() {
 // Each iron condor has a put side (Bull Put Credit) and call side (Bear Call Credit).
 // We split into two vertical spread candidates so the table shows both opportunities.
 
-function mapPutSpread(r, idx) {
-  if (!r.short_put || !r.long_put) return null;
-  const credit    = +(r.credit ?? r.mid_credit ?? 0);
-  const width     = +(r.width ?? Math.abs(r.short_put - r.long_put));
-  const maxRisk   = +(r.max_risk ?? (width - credit));
-  const ror       = maxRisk > 0 ? credit / maxRisk : 0;
-  const probOtm   = +(r.prob_otm ?? r.put_prob_otm ?? 0);
-  const iv        = +(r.iv ?? 0) > 1 ? +(r.iv) / 100 : +(r.iv ?? 0);
-  const oi        = +(r.short_put_oi ?? r.open_interest ?? 0);
-  const spreadMax = +(r.spread_max ?? 0);
-
-  return {
-    ticker:               r.symbol,
-    price:                +(r.spot ?? 0),
-    bias_score:           0.6,
-    bias_label:           'Bullish',
-    spread_type:          'Bull Put Credit',
-    expiration:           r.expiry ? new Date(r.expiry + 'T12:00:00Z').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : '—',
-    dte:                  +(r.dte ?? 0),
-    short_strike:         +(r.short_put),
-    long_strike:          +(r.long_put),
-    width:                +width.toFixed(2),
-    credit:               Math.round(credit * 100),
-    max_risk:             Math.round(maxRisk * 100),
-    max_profit:           Math.round(credit * 100),
-    return_on_risk:       +ror.toFixed(4),
-    breakeven:            +(r.short_put - credit).toFixed(2),
-    iv_rank:              +iv.toFixed(4),
-    iv_percentile:        +iv.toFixed(4),
-    open_interest:        oi,
-    bid_ask_pct:          +spreadMax.toFixed(4),
-    earnings_days:        r.earnings ? 0 : 999,
-    earnings_date:        r.earnings_date || '—',
-    earnings:             !!r.earnings,
-    earnings_estimated:   !!r.earnings_estimated,
-    estimated_next_earnings: r.estimated_next_earnings || null,
-    probability_estimate: +probOtm.toFixed(4),
-    score:                +(r.score ?? 0),
-    sector:               r.sector || '—',
-    liquidity:            spreadMax <= 0.05 ? 'Excellent' : spreadMax <= 0.15 ? 'Good' : 'Fair',
-    passed:               !!r.passed,
-    price_source:         'schwab',
-    rank:                 idx + 1,
-  };
+// Only use the two same-snapshot quotes for this vertical. Legacy rows
+// contain option symbols but no prices, so cannot be priced safely.
+async function pages(params) {
+  const rows=[];
+  for (let offset=0; ;offset+=500) {
+    const batch=await sbGet(params+'&limit=500&offset='+offset);
+    if (!Array.isArray(batch)) throw new Error('Invalid page');
+    rows.push(...batch);
+    if (batch.length<500) return rows;
+  }
 }
 
-function mapCallSpread(r, idx) {
-  if (!r.short_call || !r.long_call) return null;
-  const credit    = +(r.credit ?? r.mid_credit ?? 0);
-  const width     = +(r.width ?? Math.abs(r.long_call - r.short_call));
-  const maxRisk   = +(r.max_risk ?? (width - credit));
-  const ror       = maxRisk > 0 ? credit / maxRisk : 0;
-  const probOtm   = +(r.prob_otm ?? r.call_prob_otm ?? 0);
-  const iv        = +(r.iv ?? 0) > 1 ? +(r.iv) / 100 : +(r.iv ?? 0);
-  const oi        = +(r.short_call_oi ?? r.open_interest ?? 0);
-  const spreadMax = +(r.spread_max ?? 0);
-
+function attachLegs(rows,legs,runId) {
+  const key=(sym,expiry,type,strike,code)=>JSON.stringify([sym,expiry,type,+strike,code]);
+  const index=new Map();
+  for (const l of legs) if(l.scan_run_id===runId && l.occ_symbol)
+    index.set(key(l.symbol,l.expiry,l.option_type,l.strike,l.occ_symbol),l);
+  for(const r of rows){
+    r.quotes={};
+    for(const side of ['put','call']){
+      const find=pos=>index.get(key(r.symbol,r.expiry,side==='put'?'P':'C',
+        r[pos+'_'+side],r.source_payload?.['option_'+side+'_'+pos]));
+      const short=find('short'),long=find('long');
+      if(short && long) r.quotes[side]={short_bid:short.bid,short_ask:short.ask,
+        long_bid:long.bid,long_ask:long.ask,iv:short.iv,delta:short.delta,
+        short_time:short.quote_time,long_time:long.quote_time};
+    }
+  }
+}
+function cents(v) {
+  if (!['number','string'].includes(typeof v) || !/^\d+(\.\d+)?$/.test(String(v))) return null;
+  const n = Number(v)*100;
+  return Number.isSafeInteger(Math.round(n)) && Math.abs(n-Math.round(n)) < 1e-7 ? Math.round(n) : null;
+}
+function vertical(r,side) {
+  const put = side === 'put';
+  const q = r.quotes?.[side];
+  if (!q || !r.symbol || !r.expiry) return null;
+  const short = cents(r['short_'+side]), long = cents(r['long_'+side]);
+  if (!short || !long) return null;
+  const width = put ? short-long : long-short;
+  const [sb,sa,lb,la] = [q.short_bid,q.short_ask,q.long_bid,q.long_ask].map(cents);
+  if ([sb,sa,lb,la].includes(null) || sa<sb || la<lb || la===0) return null;
+  const credit = sb-la, risk = width-credit;
+  if (credit<=0 || risk<=0) return null;
+  const prob = q.delta==null ? null : 1-Math.abs(Number(q.delta));
+  const spread = Math.max(sa-sb,la-lb)/100;
   return {
-    ticker:               r.symbol,
-    price:                +(r.spot ?? 0),
-    bias_score:           -0.6,
-    bias_label:           'Bearish',
-    spread_type:          'Bear Call Credit',
-    expiration:           r.expiry ? new Date(r.expiry + 'T12:00:00Z').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : '—',
-    dte:                  +(r.dte ?? 0),
-    short_strike:         +(r.short_call),
-    long_strike:          +(r.long_call),
-    width:                +width.toFixed(2),
-    credit:               Math.round(credit * 100),
-    max_risk:             Math.round(maxRisk * 100),
-    max_profit:           Math.round(credit * 100),
-    return_on_risk:       +ror.toFixed(4),
-    breakeven:            +(r.short_call + credit).toFixed(2),
-    iv_rank:              +iv.toFixed(4),
-    iv_percentile:        +iv.toFixed(4),
-    open_interest:        oi,
-    bid_ask_pct:          +spreadMax.toFixed(4),
-    earnings_days:        r.earnings ? 0 : 999,
-    earnings_date:        r.earnings_date || '—',
-    earnings:             !!r.earnings,
-    earnings_estimated:   !!r.earnings_estimated,
-    estimated_next_earnings: r.estimated_next_earnings || null,
-    probability_estimate: +probOtm.toFixed(4),
-    score:                +(r.score ?? 0),
-    sector:               r.sector || '—',
-    liquidity:            spreadMax <= 0.05 ? 'Excellent' : spreadMax <= 0.15 ? 'Good' : 'Fair',
-    passed:               !!r.passed,
-    price_source:         'schwab',
-    rank:                 idx + 1,
+    ticker:r.symbol, price:Number(r.spot), bias_label:put?'Bullish':'Bearish',
+    bias_score:put?1:-1, spread_type:put?'Bull Put Credit':'Bear Call Credit',
+    expiration:r.expiry, dte:Number(r.dte), short_strike:short/100, long_strike:long/100,
+    width:width/100, short_bid:sb/100, long_ask:la/100,
+    credit, max_profit:credit, max_risk:risk, return_on_risk:credit/risk,
+    breakeven:(short+(put?-credit:credit))/100,
+    short_quote_time:q.short_time??null, long_quote_time:q.long_time??null,
+    implied_volatility:q.iv==null?null:Number(q.iv)/100,
+    open_interest:Number(r['short_'+side+'_oi']??0), bid_ask_dollars:spread,
+    earnings_days:r.earnings?0:999, earnings_date:r.earnings_date||'—',
+    earnings:!!r.earnings, earnings_estimated:!!r.earnings_estimated,
+    estimated_next_earnings:r.estimated_next_earnings||null,
+    probability_estimate:prob!=null && prob>=0 && prob<=1 ? Number(prob):null,
+    score:Math.max(0,Math.min(10,Number(r.score)||0))/10,
+    sector:r.sector||'—', liquidity:spread<=0.05?'Excellent':spread<=0.15?'Good':'Fair',
+    price_source:'schwab-snapshot'
   };
 }
-
-// ── Handler ───────────────────────────────────────────────────────────────────
 
 exports.handler = async (event) => {
   if (event.httpMethod === 'OPTIONS') return { statusCode: 204, headers: CORS, body: '' };
@@ -164,7 +137,7 @@ exports.handler = async (event) => {
   // Get latest scan run
   let run;
   try { run = await latestRun(); }
-  catch (e) { return j({ error: 'Could not fetch scan run: ' + e.message }, 502); }
+  catch (e) { return j({ error: 'Could not fetch scan run' }, 502); }
 
   if (!run) return j({ error: 'No scan data available yet. The Schwab scan may still be running.' }, 503);
 
@@ -172,8 +145,7 @@ exports.handler = async (event) => {
   let params = [
     'select=*',
     `scan_run_id=eq.${encodeURIComponent(run.id)}`,
-    'order=score.desc,roc.desc',
-    'limit=500',
+    'order=score.desc,roc.desc,id.asc',
   ];
 
   // Filter to requested tickers if provided
@@ -183,9 +155,17 @@ exports.handler = async (event) => {
 
   let rows;
   try {
-    rows = await sbGet(`scan_candidates?${params.join('&')}`);
+    rows = await pages('scan_candidates?'+params.join('&'));
+    const symbols=[...new Set(rows.map(r=>encodeURIComponent(r.symbol)))];
+    const legs=[];
+    for(let i=0;i<symbols.length;i+=75){
+      const filter='&symbol=in.('+symbols.slice(i,i+75).join(',')+')';
+      legs.push(...await pages('scan_option_chain?select=scan_run_id,symbol,expiry,option_type,strike,occ_symbol,bid,ask,iv,delta,quote_time&scan_run_id=eq.'+
+        encodeURIComponent(run.id)+filter+'&order=id.asc'));
+    }
+    attachLegs(rows,legs,run.id);
   } catch (e) {
-    return j({ error: 'Could not fetch candidates: ' + e.message }, 502);
+    return j({ error: 'Could not fetch candidates or leg prices' }, 502);
   }
 
   if (!Array.isArray(rows)) return j({ error: 'Unexpected response from Supabase' }, 502);
@@ -193,16 +173,26 @@ exports.handler = async (event) => {
   // Split each condor into put and call vertical spreads
   const candidates = [];
   for (const r of rows) {
+    if (r.dte==null || !Number.isFinite(+r.dte) || +r.dte < (body.dte_min??0) || +r.dte > (body.dte_max??Infinity)) continue;
+    if (body.avoid_earnings && r.earnings) continue;
     if (strategy === 'auto' || strategy === 'bull_put') {
-      const put = mapPutSpread(r, 0);
+      const put = vertical(r, 'put');
       if (put) candidates.push(put);
     }
     if (strategy === 'auto' || strategy === 'bear_call') {
-      const call = mapCallSpread(r, 0);
+      const call = vertical(r, 'call');
       if (call) candidates.push(call);
     }
   }
 
+  // The same two legs can occur in more than one parent condor.
+  const seen = new Set();
+  for (let i=0; i<candidates.length; i++) {
+    const c=candidates[i];
+    const key=JSON.stringify([c.ticker,c.expiration,c.spread_type,c.short_strike,c.long_strike]);
+    if (seen.has(key)) candidates.splice(i--,1);
+    else seen.add(key);
+  }
   // Re-rank by score
   candidates.sort((a, b) => b.score - a.score);
   candidates.forEach((c, i) => { c.rank = i + 1; });
@@ -217,6 +207,7 @@ exports.handler = async (event) => {
     },
     results: candidates,
     meta: {
+      rows_without_quotes: rows.filter(r=>(strategy!=='bear_call'&&!r.quotes.put)||(strategy!=='bull_put'&&!r.quotes.call)).length,
       condors_in_run:   rows.length,
       spreads_returned: candidates.length,
     }

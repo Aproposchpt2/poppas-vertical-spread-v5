@@ -1,0 +1,86 @@
+--- a/netlify/functions/scan-build-db.js
++++ b/netlify/functions/scan-build-db.js
+@@ -281,7 +281,44 @@
+   return out;
+ }
+ 
++// Persist only contracts referenced by selected candidates. No new Schwab request.
++function collectLegs(chain, candidates, target) {
++  if (!candidates.length) return;
++  const read = v => v == null || String(v).trim()==="" ? null : num(v);
++  const byContract = new Map(schwabOptionRows(chain).map(o => [o.option, o]));
++  for (const r of candidates) {
++    const legs = [];
++    for (const side of ['put','call']) for (const position of ['short','long']) {
++      const code = r.source_payload['option_'+side+'_'+position];
++      const o = byContract.get(code);
++      if (!o?.symbol || o.nonStandard || (o.multiplier != null && +o.multiplier !== 100) ||
++          o.ek !== r.expiry || o.strike !== r[position+'_'+side] ||
++          o.type !== (side==='put'?'P':'C')) continue;
++      const ms = num(o.quoteTimeInLong ?? o.quoteTime);
++      const quote_time = ms >= 1e12 && ms < 1e13 ? new Date(ms).toISOString() : null;
++      const vol = read(o.volatility);
++      legs.push({symbol:r.symbol, expiry:r.expiry, dte:r.dte, spot:r.spot,
++        option_type:o.type, strike:o.strike, occ_symbol:code, monthly_chain:true,
++        bid:read(o.bid), ask:read(o.ask), delta:read(o.delta), open_interest:read(o.openInterest),
++        iv:vol==null?null:vol>1.5?vol:round2(vol*100), quote_time});
++    }
++    target.set(r,legs);
++  }
++}
++
++async function saveLegs(scanRunId, rows, legsByRow) {
++  const unique = new Map();
++  for (const row of rows) for (const leg of legsByRow.get(row) || []) {
++    unique.set(leg.occ_symbol,{...leg,scan_run_id:scanRunId});
++  }
++  if (!unique.size) return;
++  await sbFetch("scan_option_chain?on_conflict=scan_run_id,symbol,expiry,option_type,strike,occ_symbol", {
++    method:"POST", headers:{Prefer:"resolution=merge-duplicates,return=minimal"},
++    body:JSON.stringify([...unique.values()])
++  });
++}
++
+ function candidateKey(r) { return [r.scan_run_id, r.symbol, r.expiry, r.short_put, r.long_put, r.short_call, r.long_call, r.width].join("|"); }
+ 
+ async function insertRows(scanRunId, rows) {
+   if (!rows.length) return 0;
+@@ -345,18 +382,27 @@
+     while (pending < total && (Date.now() - t0) < MAX_RUN_MS) {
+       const batch = universe.slice(pending, pending + CHUNK);
+       const queue = [...batch];
+-      const allRows = [];
+-      await Promise.all(Array.from({ length: Math.min(CONCURRENCY, queue.length || 1) }, async () => {
+-        while (queue.length) {
+-          const [sym, name, sector, market] = queue.shift();
+-          const ch = await fetchSchwabChain(req, sym);
+-          scanned++;
+-          if (ch) allRows.push(...scanAll(ch, sym, name, sector, market, earnings, todayStr));
+-          await sleep(100 + Math.random() * 180);
+-        }
+-      }));
+-      lastInsertedRows = allRows.length ? await insertRows(run.id, allRows) : 0;
++      const allRows = [];
++      const legsByRow = new Map();
++      await Promise.all(Array.from({ length: Math.min(CONCURRENCY, queue.length || 1) }, async () => {
++        while (queue.length) {
++          const [sym, name, sector, market] = queue.shift();
++          const ch = await fetchSchwabChain(req, sym);
++          scanned++;
++          if (ch) {
++            const candidates = scanAll(ch, sym, name, sector, market, earnings, todayStr);
++            allRows.push(...candidates);
++            collectLegs(ch,candidates,legsByRow);
++          }
++          await sleep(100 + Math.random() * 180);
++        }
++      }));
++      lastInsertedRows = allRows.length ? await insertRows(run.id, allRows) : 0;
++      // Keep the existing condor scan available if quote storage is unavailable.
++      // V5 rejects any missing legs and never substitutes condor prices.
++      try { await saveLegs(run.id,allRows,legsByRow); }
++      catch { console.error("Option quote write failed",run.id,pending); }
+       lastBatchRows = allRows.length;
+       pending += batch.length;
+       batchesProcessed++;
+       const count = await candidateCount(run.id);

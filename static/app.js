@@ -45,7 +45,7 @@ function getSortVal(row, col) {
     case "maxrisk":  return row.max_risk ?? 0;
     case "ror":      return row.return_on_risk ?? 0;
     case "pop":      return row.probability_estimate ?? 0;
-    case "ivrank":   return row.iv_rank ?? 0;
+    case "ivrank":   return row.implied_volatility ?? 0;
     case "score":    return row.score ?? 0;
     default:         return 0;
   }
@@ -123,7 +123,7 @@ function formatPercent(value, digits = 0) {
 }
 
 function modeLabel(mode) {
-  return mode === "local" ? "Model Data Mode" : "Live Data Mode";
+  return mode === "local" ? "Model Data Mode" : "Scan snapshot";
 }
 
 function expirationFromDte(dte) {
@@ -172,7 +172,7 @@ function createDemoCandidate(ticker, index, config) {
     .12 * Math.min(openInterest / 2500, 1) -
     Math.max(0, bidAskPct - .18) * .6
   ));
-  const breakeven = bullish ? shortStrike - creditPerShare : shortStrike + creditPerShare;
+  const breakeven = shortStrike + (bullish ? -credit : credit)/100;
   const maxProfit = credit;
   const probabilityEstimate = Math.max(.51, Math.min(.97, .58 + cushion / price * 1.7 + seededUnit(seed, 14) * .08));
 
@@ -180,8 +180,8 @@ function createDemoCandidate(ticker, index, config) {
     ticker, price, bias_score: biasScore, bias_label: biasLabel, spread_type: spreadType,
     expiration: expirationFromDte(dte), dte, short_strike: shortStrike, long_strike: longStrike,
     width, credit, max_risk: maxRisk, max_profit: maxProfit, return_on_risk: credit / maxRisk,
-    breakeven, iv_rank: ivRank, iv_percentile: ivPercentile, open_interest: openInterest,
-    bid_ask_pct: bidAskPct, earnings_days: earningsDays, probability_estimate: probabilityEstimate,
+    breakeven, implied_volatility: ivRank, iv_percentile: ivPercentile, open_interest: openInterest,
+    bid_ask_dollars: bidAskPct, earnings_days: earningsDays, probability_estimate: probabilityEstimate,
     score, sector: ["Technology", "Communication Services", "Consumer Cyclical", "Financial Services"][seed % 4],
     liquidity: bidAskPct <= .12 ? "Excellent" : bidAskPct <= .22 ? "Good" : "Fair",
     rank: index + 1,
@@ -191,10 +191,10 @@ function createDemoCandidate(ticker, index, config) {
 function buildDemoResults(tickers, config) {
   const candidates = tickers.map((ticker, index) => createDemoCandidate(ticker, index, config));
   return candidates.filter(row => {
-    if (row.iv_rank * 100 < config.ivRank) return false;
+    if (row.implied_volatility * 100 < config.ivRank) return false;
     if (row.return_on_risk * 100 < config.minRor) return false;
     if (row.open_interest < config.minOi) return false;
-    if (row.bid_ask_pct > config.maxBidAsk) return false;
+    if (row.bid_ask_dollars > config.maxBidAsk) return false;
     if (row.probability_estimate * 100 < config.minPop) return false;
     if (config.avoidEarnings && row.earnings_days <= 7) return false;
     if (config.directionalConfirmation && config.strategy === "auto" && Math.abs(row.bias_score) < .08) return false;
@@ -248,6 +248,7 @@ async function fetchLiveResults(config) {
     if (!Array.isArray(payload.results)) throw new Error("Invalid response");
     state.mode = payload.mode || "live";
     state.scanRun = payload.scan_run || null;
+    state.missingQuotes=payload.meta?.rows_without_quotes||0;
     return payload.results;
   } finally {
     clearTimeout(timeout);
@@ -301,21 +302,36 @@ function setLoading(isLoading) {
 }
 
 function renderAll(scannedCount) {
+  state.scannedCount=scannedCount;
   applySearchAndSort();
-  const rows = state.results;
+}
+function summarize(scannedCount) {
+  const rows = state.filteredResults;
   const avgRor = rows.length ? rows.reduce((sum, row) => sum + Number(row.return_on_risk), 0) / rows.length : 0;
   const avgScore = rows.length ? rows.reduce((sum, row) => sum + Number(row.score), 0) / rows.length : 0;
   const avgPop = rows.length ? rows.reduce((sum, row) => sum + Number(row.probability_estimate || 0), 0) / rows.length : 0;
   const higherChanceCount = rows.filter(row => Number(row.probability_estimate || 0) >= .70).length;
-  els.metricScanned.textContent = scannedCount;
+  const pricedSymbols = new Set(state.results.map(row=>row.ticker)).size;
+  const qualifiedSymbols = new Set(rows.map(row=>row.ticker)).size;
+  els.metricScanned.textContent = pricedSymbols;
   els.metricQualified.textContent = rows.length;
-  els.qualifiedCount.textContent = rows.length;
-  els.metricRor.textContent = rows.length ? formatPercent(avgRor) : "—";
+  els.qualifiedCount.textContent = qualifiedSymbols;
+  els.metricRor.textContent = rows.length ? formatPercent(avgRor, 2) : "—";
   els.metricScore.textContent = rows.length ? Math.round(avgScore * 100) : "—";
-  els.topScore.textContent = rows.length ? Math.round(rows[0].score * 100) : "—";
+  els.topScore.textContent = rows.length ? Math.round(Math.max(...rows.map(r=>r.score)) * 100) : "—";
   els.resultsSummary.textContent = rows.length
-    ? `${rows.length} candidate${rows.length === 1 ? "" : "s"} passed filters · Avg POP ${formatPercent(avgPop)} · ${higherChanceCount} with POP ≥ 70%.`
+    ? `${rows.length} candidate${rows.length === 1 ? "" : "s"} passed filters · Avg short OTM ${formatPercent(avgPop)} · ${higherChanceCount} with short OTM ≥ 70%.`
     : "No spreads passed the current filters.";
+  els.resultsSummary.textContent = `${scannedCount} requested · ${pricedSymbols} symbols priced · ${qualifiedSymbols} unique symbols passed · ` + els.resultsSummary.textContent;
+  if (state.missingQuotes) {
+    els.resultsSummary.textContent = (!pricedSymbols ? "Pricing unavailable. " : els.resultsSummary.textContent+" ") + state.missingQuotes+" source rows missing leg quotes.";
+    if (!pricedSymbols) {
+      els.metricScanned.textContent=els.metricQualified.textContent=els.qualifiedCount.textContent="—";
+      els.scannerStatus.textContent="Quotes unavailable";
+    }
+  }
+  els.emptyState.querySelector("h3").textContent = !state.results.length && state.missingQuotes ? "Individual option quotes unavailable" : "No qualifying verticals";
+  els.emptyState.querySelector("p").textContent = state.missingQuotes ? state.missingQuotes+" source rows lack individual quotes. A fresh scan with leg prices is required." : "Check filters and quote availability.";
   els.emptyState.classList.toggle("hidden", rows.length > 0);
   els.tableWrap.classList.toggle("hidden", rows.length === 0);
   els.exportButton.disabled = rows.length === 0;
@@ -335,10 +351,10 @@ function applySearchAndSort() {
   let rows = state.results.filter(row => {
     if (!`${row.ticker} ${row.spread_type} ${row.bias_label}`.toLowerCase().includes(query)) return false;
     if ((row.probability_estimate ?? 0) < minProbOtm)  return false;
-    if ((row.iv_rank ?? 0) < minIvRank)                return false;
+    if ((row.implied_volatility ?? 0) < minIvRank)                return false;
     if ((row.return_on_risk ?? 0) < minRor)            return false;
     if ((row.open_interest ?? 0) < minOi)              return false;
-    if ((row.bid_ask_pct ?? 0) > maxBidAsk)            return false;
+    if ((row.bid_ask_dollars ?? 0) > maxBidAsk)            return false;
     return true;
   });
 
@@ -359,6 +375,7 @@ function applySearchAndSort() {
 
   state.filteredResults = rows;
   renderTable();
+  summarize(state.scannedCount||0);
 }
 
 function badgeClass(label) {
@@ -379,9 +396,9 @@ function renderTable() {
       <td>${formatStrike(row.short_strike)} / ${formatStrike(row.long_strike)}<div class="sub-value">${formatStrike(row.width)} wide</div></td>
       <td class="positive">${formatMoney(row.credit)}</td>
       <td>${formatMoney(row.max_risk)}</td>
-      <td class="positive">${formatPercent(row.return_on_risk)}</td>
+      <td class="positive">${formatPercent(row.return_on_risk, 2)}</td>
       <td>${formatPercent(row.probability_estimate)}</td>
-      <td>${formatPercent(row.iv_rank)}</td>
+      <td>${formatPercent(row.implied_volatility)}</td>
       <td><span class="score-pill">${Math.round(row.score * 100)}</span></td>
       <td><button class="row-action" data-index="${state.results.indexOf(row)}">Analyze</button></td>
     </tr>
@@ -393,11 +410,11 @@ function renderTable() {
 }
 
 function formatStrike(value) {
-  return Number.isInteger(Number(value)) ? Number(value).toFixed(0) : Number(value).toFixed(1);
+  return Number.isInteger(Number(value)) ? Number(value).toFixed(0) : Number(value).toFixed(2);
 }
 
 function renderCharts() {
-  const rows = state.results.slice(0, 8);
+  const rows = state.filteredResults.slice(0, 8);
   if (!rows.length) {
     els.biasChart.className = "bar-chart chart-placeholder";
     els.scoreChart.className = "bar-chart chart-placeholder";
@@ -418,7 +435,7 @@ function renderCharts() {
 
 function renderAlerts() {
   const threshold = Number(els.alertThreshold.value) / 100;
-  const alerts = state.results.filter(row => row.score >= threshold);
+  const alerts = state.filteredResults.filter(row => row.score >= threshold);
   if (!alerts.length) {
     els.alertsList.innerHTML = '<p class="muted">No candidates meet the current alert threshold.</p>';
     return;
@@ -426,7 +443,7 @@ function renderAlerts() {
   els.alertsList.innerHTML = alerts.map((row, index) => `
     <button class="alert-row" data-index="${state.results.indexOf(row)}" type="button">
       <span class="alert-rank">${index + 1}</span>
-      <span><strong>${row.ticker} · ${row.spread_type}</strong><small>${formatStrike(row.short_strike)} / ${formatStrike(row.long_strike)} · ${formatPercent(row.return_on_risk)} ROR · ${formatPercent(row.probability_estimate)} POP · ${row.dte} DTE</small></span>
+      <span><strong>${row.ticker} · ${row.spread_type}</strong><small>${formatStrike(row.short_strike)} / ${formatStrike(row.long_strike)} · ${formatPercent(row.return_on_risk, 2)} ROR · ${formatPercent(row.probability_estimate)} short OTM · ${row.dte} DTE</small></span>
       <span class="score-pill">${Math.round(row.score * 100)}</span>
     </button>
   `).join("");
@@ -441,8 +458,7 @@ function createPayoffSvg(row) {
   const maxProfit = Number(row.credit);
   const maxLoss = Number(row.max_risk);
   const points = [];
-  for (let i = 0; i <= 70; i += 1) {
-    const price = minPrice + (maxPrice - minPrice) * i / 70;
+  for (const price of [minPrice,row.short_strike,row.breakeven,row.long_strike,maxPrice].sort((a,b)=>a-b)) {
     let pnl;
     if (row.spread_type.includes("Bull Put")) {
       if (price >= row.short_strike) pnl = maxProfit;
@@ -460,7 +476,9 @@ function createPayoffSvg(row) {
   const zeroY = pad + maxProfit / (maxProfit + maxLoss) * (height - pad * 2);
   const shortX = pad + (row.short_strike - minPrice) / (maxPrice - minPrice) * (width - pad * 2);
   const longX = pad + (row.long_strike - minPrice) / (maxPrice - minPrice) * (width - pad * 2);
-  const centerPrice = (row.short_strike + row.long_strike) / 2;
+  const centerPrice = row.breakeven;
+  const bull = row.spread_type.includes("Bull Put");
+  const profitEdge=bull?width-pad:pad, lossEdge=bull?pad:width-pad;
   const spotX = pad + (Number(row.price) - minPrice) / (maxPrice - minPrice) * (width - pad * 2);
   const centerX = pad + (centerPrice - minPrice) / (maxPrice - minPrice) * (width - pad * 2);
   const xLeft = Math.min(shortX, longX);
@@ -471,15 +489,14 @@ function createPayoffSvg(row) {
   const pointsLine = points.join(" ");
   return `
     <svg class="payoff-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="Expiration payoff diagram">
-      <polygon points="${pad},${chartBottom} ${xLeft},${chartBottom} ${xLeft},${maxProfitY} ${xRight},${maxProfitY} ${xRight},${chartBottom} ${width-pad},${chartBottom}" fill="rgba(85,214,169,.12)" />
-      <polygon points="${pad},${chartBottom} ${xLeft},${chartBottom} ${xLeft},${zeroY} ${pad},${zeroY}" fill="rgba(255,123,131,.12)" />
-      <polygon points="${xRight},${zeroY} ${xRight},${chartBottom} ${width-pad},${chartBottom} ${width-pad},${zeroY}" fill="rgba(255,123,131,.12)" />
+      <polygon points="${profitEdge},${zeroY} ${profitEdge},${maxProfitY} ${shortX},${maxProfitY} ${centerX},${zeroY}" fill="rgba(85,214,169,.12)" />
+      <polygon points="${lossEdge},${zeroY} ${lossEdge},${chartBottom} ${longX},${chartBottom} ${centerX},${zeroY}" fill="rgba(255,123,131,.12)" />
       <line x1="${pad}" y1="${zeroY}" x2="${width-pad}" y2="${zeroY}" stroke="rgba(154,169,186,.45)" stroke-dasharray="5 5" />
       <line x1="${shortX}" y1="${chartTop}" x2="${shortX}" y2="${chartBottom}" stroke="rgba(212,181,106,.32)" stroke-dasharray="3 3" />
       <line x1="${longX}" y1="${chartTop}" x2="${longX}" y2="${chartBottom}" stroke="rgba(212,181,106,.22)" stroke-dasharray="3 3" />
       <line x1="${spotX}" y1="${chartTop-8}" x2="${spotX}" y2="${chartBottom}" stroke="rgba(108,168,255,.5)" stroke-dasharray="4 4" />
       <polyline points="${pointsLine}" fill="none" stroke="#63d4ff" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" />
-      <circle cx="${centerX}" cy="${maxProfitY}" r="4" fill="#55d6a9" />
+      <circle cx="${centerX}" cy="${zeroY}" r="4" fill="#55d6a9" />
       <text x="${pad}" y="${chartTop-12}" fill="#55d6a9" font-size="11">Max profit ${formatMoney(maxProfit)}</text>
       <text x="${width-pad}" y="${chartBottom+16}" fill="#ff7b83" font-size="11" text-anchor="end">Max loss ${formatMoney(maxLoss)}</text>
       <text x="${spotX}" y="${chartTop-16}" fill="#6ca8ff" font-size="10" text-anchor="middle">Spot ${formatMoney(Number(row.price))}</text>
@@ -490,12 +507,12 @@ function createPayoffSvg(row) {
 
 function createSpreadGauges(row) {
   const pop = Math.round(Number(row.probability_estimate || 0) * 100);
-  const iv = Math.round(Number(row.iv_rank || 0) * 100);
-  const ror = Math.round(Number(row.return_on_risk || 0) * 100);
+  const iv = Math.round(Number(row.implied_volatility || 0) * 100);
+  const ror = +(Number(row.return_on_risk || 0) * 100).toFixed(2);
   return `
     <div class="spread-gauges">
-      ${gaugeRow("Estimated POP", pop)}
-      ${gaugeRow("IV Rank", iv)}
+      ${gaugeRow("Estimated short OTM", pop)}
+      ${gaugeRow("IV", iv)}
       ${gaugeRow("Return on Risk", ror)}
     </div>
   `;
@@ -503,7 +520,7 @@ function createSpreadGauges(row) {
 
 function gaugeRow(label, value) {
   const clamped = Math.max(0, Math.min(100, Number(value)));
-  return `<div class="spread-gauge-row"><span>${label}</span><div class="spread-gauge-track"><div class="spread-gauge-fill" style="width:${clamped}%"></div></div><strong>${clamped}%</strong></div>`;
+  return `<div class="spread-gauge-row"><span>${label}</span><div class="spread-gauge-track"><div class="spread-gauge-fill" style="width:${clamped}%"></div></div><strong>${value}%</strong></div>`;
 }
 
 function openDetail(index) {
@@ -520,17 +537,20 @@ function openDetail(index) {
       ${detailStat("Strategy", row.spread_type)}
       ${detailStat("Expiration", `${row.expiration} · ${row.dte} DTE`)}
       ${detailStat("Short / long strikes", `${formatStrike(row.short_strike)} / ${formatStrike(row.long_strike)}`)}
+      ${detailStat("Short bid / long ask", "$"+formatStrike(row.short_bid)+" / $"+formatStrike(row.long_ask))}
+      ${detailStat("Short quote", formatPacific(row.short_quote_time))}
+      ${detailStat("Long quote", formatPacific(row.long_quote_time))}
       ${detailStat("Net credit", formatMoney(row.credit))}
       ${detailStat("Maximum risk", formatMoney(row.max_risk))}
-      ${detailStat("Return on risk", formatPercent(row.return_on_risk))}
+      ${detailStat("Return on risk", formatPercent(row.return_on_risk, 2))}
       ${detailStat("Breakeven", formatStrike(row.breakeven))}
-      ${detailStat("Estimated POP", formatPercent(row.probability_estimate))}
-      ${detailStat("IV rank", formatPercent(row.iv_rank))}
+      ${detailStat("Estimated short OTM", formatPercent(row.probability_estimate))}
+      ${detailStat("IV", formatPercent(row.implied_volatility))}
       ${detailStat("Liquidity", `${row.liquidity} · ${row.open_interest.toLocaleString()} OI`)}
     </div>
     <div class="payoff-card"><h3>Expiration payoff profile</h3>${createPayoffSvg(row)}</div>
     <div class="payoff-card"><h3>Setup quality gauges</h3>${createSpreadGauges(row)}</div>
-    <div class="analysis-notes"><strong>Research interpretation:</strong> This candidate is ranked from return on risk, directional alignment, IV rank, and liquidity. The estimate does not account for commissions, assignment risk, volatility changes after entry, or intraday execution slippage.</div>
+    <div class="analysis-notes"><strong>Research interpretation:</strong> Score is the parent condor checklist out of 10 scaled to 100. Direction describes the strategy only. Short OTM is a delta-based estimate, not probability of profit. Credit uses the short bid less the long ask for 100 shares. The estimate does not account for commissions, assignment risk, volatility changes after entry, or intraday execution slippage.</div>
     <div class="drawer-actions">
       <button class="primary-button" id="saveToJournal" type="button">Save to trade journal</button>
       <button class="ghost-button" id="copySpread" type="button">Copy spread</button>
@@ -567,7 +587,7 @@ function saveToJournal(row) {
 }
 
 async function copySpread(row) {
-  const text = `${row.ticker} ${row.spread_type}: Sell ${formatStrike(row.short_strike)} / Buy ${formatStrike(row.long_strike)}, ${row.expiration}, credit ${formatMoney(row.credit)}, max risk ${formatMoney(row.max_risk)}, ROR ${formatPercent(row.return_on_risk)}.`;
+  const text = `${row.ticker} ${row.spread_type}: Sell ${formatStrike(row.short_strike)} / Buy ${formatStrike(row.long_strike)}, ${row.expiration}, credit ${formatMoney(row.credit)}, max risk ${formatMoney(row.max_risk)}, ROR ${formatPercent(row.return_on_risk, 2)}.`;
   try { await navigator.clipboard.writeText(text); } catch { /* browser may block clipboard */ }
   const button = document.getElementById("copySpread");
   button.textContent = "Copied";
@@ -583,7 +603,7 @@ function openJournal() {
   } else {
     els.journalEntries.innerHTML = state.journal.map((row, index) => `
       <div class="journal-entry">
-        <div><strong>${row.ticker} · ${row.spread_type}</strong><small>${formatStrike(row.short_strike)} / ${formatStrike(row.long_strike)} · ${row.expiration} · ${formatPercent(row.return_on_risk)} ROR</small></div>
+        <div><strong>${row.ticker} · ${row.spread_type}</strong><small>${formatStrike(row.short_strike)} / ${formatStrike(row.long_strike)} · ${row.expiration} · ${formatPercent(row.return_on_risk, 2)} ROR</small></div>
         <button class="delete-journal" data-index="${index}" type="button">Remove</button>
       </div>`).join("");
     els.journalEntries.querySelectorAll(".delete-journal").forEach(button => button.addEventListener("click", () => {
@@ -598,7 +618,7 @@ function openJournal() {
 
 function exportCsv() {
   if (!state.filteredResults.length) return;
-  const headers = ["ticker","bias_label","spread_type","expiration","dte","short_strike","long_strike","credit","max_risk","return_on_risk","probability_estimate","iv_rank","open_interest","score"];
+  const headers = ["ticker","bias_label","spread_type","expiration","dte","short_strike","long_strike","short_bid","long_ask","short_quote_time","long_quote_time","credit","max_profit","max_risk","breakeven","return_on_risk","probability_estimate","implied_volatility","open_interest","score"];
   const rows = state.filteredResults.map(row => headers.map(key => JSON.stringify(row[key] ?? "")).join(","));
   const blob = new Blob([[headers.join(","), ...rows].join("\n")], { type: "text/csv;charset=utf-8" });
   const url = URL.createObjectURL(blob);
@@ -623,7 +643,7 @@ function resetForm() {
   els.maxBidAsk.value = DEFAULTS.maxBidAsk;
   els.monthlyChainOnly.checked = DEFAULTS.monthlyChainOnly;
   els.avoidEarnings.checked = true;
-  els.directionalConfirmation.checked = true;
+  els.directionalConfirmation.checked = false;
   els.presetProfile.value = "balanced";
   els.symbolUniverse.value = "current";
   els.ivRankOutput.value = `${DEFAULTS.ivRank}%`;
@@ -640,7 +660,7 @@ function applyPreset() {
   els.minOi.value = preset.minOi;
   els.maxBidAsk.value = preset.maxBidAsk.toFixed(2);
   els.avoidEarnings.checked = preset.avoidEarnings;
-  els.directionalConfirmation.checked = preset.directionalConfirmation;
+  els.directionalConfirmation.checked = false;
   els.ivRankOutput.value = `${preset.ivRank}%`;
   els.rorOutput.value = `${preset.minRor}%`;
   els.minPopOutput.value = `${preset.minPop}%`;
